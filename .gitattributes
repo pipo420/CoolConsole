@@ -1,0 +1,5 @@
+# Los scripts de Windows se guardan con saltos de línea de Windows
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.png binary
+*.ico binary

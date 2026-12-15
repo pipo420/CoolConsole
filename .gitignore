@@ -1,0 +1,9 @@
+# Todo lo que se genera al compilar o empaquetar (se rehace con compilar.ps1 / empaquetar.ps1)
+salida/
+*.exe
+*.ccx
+*.zip
+
+# Registros y archivos de diagnóstico
+*.log
+diagnostico.txt

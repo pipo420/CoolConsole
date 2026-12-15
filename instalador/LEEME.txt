@@ -1,0 +1,35 @@
+CoolConsole para Premiere Pro
+=============================
+
+Barra de búsqueda al estilo FX Console: pulsa Ctrl+Espacio en Premiere para aplicar
+efectos y cambiar escala, opacidad, volumen y más en los clips seleccionados.
+
+Requisitos: Windows 10 u 11 y Premiere Pro 25.6 o más nuevo.
+
+INSTALAR
+1. Descomprime esta carpeta (no la abras desde dentro del .zip).
+2. Doble clic en instalar.bat.
+   - Si Windows muestra "Windows protegió tu PC": Más información > Ejecutar de todas formas.
+3. Se abrirá Creative Cloud para instalar el plugin: pulsa "Instalar".
+4. Abre Premiere y ve a Window > UXP Plugins > CoolConsole. Acopla el panel donde quieras.
+
+USAR
+- Si CoolConsole no está abierta, pulsa "Abrir CoolConsole" en el panel.
+- Selecciona clips y pulsa Ctrl+Espacio.
+    gauss            busca un efecto (Tab edita sus parámetros antes de aplicarlo)
+    s 120            escala
+    o 50             opacidad
+    v -6             volumen en dB
+    r 15             rotación
+    x 960 y 540      posición
+    s += 10          suma al valor actual
+    s 100 > 120      anima del inicio al final del clip
+    s to 120         anima desde el valor actual
+    fit              ajusta el clip al cuadro
+    gap              cierra los huecos entre los clips seleccionados
+- Enter aplica, Esc cancela.
+- CoolConsole se cierra sola al cerrar Premiere.
+
+DESINSTALAR
+- Doble clic en desinstalar.bat.
+- El plugin se quita desde Creative Cloud > Plugins > Administrar plugins.

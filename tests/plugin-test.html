@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<meta charset="utf-8" />
+<div id="status"></div><div id="diag"></div><div id="log"></div>
+<pre id="out">sin terminar</pre>
+<script>
+// Simulación de Premiere. Comprueba la lógica del plugin, no la API real.
+class Tick {
+  constructor(s) { this.seconds = s; }
+  add(t) { return new Tick(this.seconds + t.seconds); }
+  subtract(t) { return new Tick(this.seconds - t.seconds); }
+  static createWithTicks(t) { return new Tick(Number(t) / 254016000000); }
+  get ticksNumber() { return Math.round(this.seconds * 254016000000); }
+}
+let detachedThrows = false; // simula efectos que no aceptan valores antes de estar en el clip
+const attachedCheck = (p) => { if (detachedThrows && p.comp && !p.comp.attached) throw new Error("efecto sin clip"); };
+let strayKey = false; // simula que activar la animación deja un keyframe de más
+class PointF { constructor(x, y) { this.x = x; this.y = y; } }
+let locked = false;
+const needLock = () => { if (!locked) throw new Error("acción creada fuera de lockedAccess"); };
+class Param {
+  constructor(displayName, value, animated) { Object.assign(this, { displayName, value, animated, keys: [] }); }
+  isTimeVarying() { return !!this.animated; }
+  async getStartValue() { return { value: { value: this.value } }; }
+  async getValueAtTime(t) {
+    if (!t) throw new Error("falta el tiempo");
+    const key = this.keys.find((k) => k.time === t.seconds);
+    const v = key ? key.value : this.value;
+    return { value: v instanceof PointF ? [v.x, v.y] : v };
+  }
+  getKeyframeListAsTickTimes() { return this.keys.map((k) => new Tick(k.time)); }
+  createKeyframe(v) {
+    if (typeof v === "number" !== (typeof this.value === "number")) throw new Error("tipo incorrecto");
+    return { value: { value: v }, position: new Tick(0) };
+  }
+  createSetValueAction(k) { needLock(); attachedCheck(this); return () => { this.value = k.value.value; }; }
+  createSetTimeVaryingAction(on) { needLock(); attachedCheck(this); return () => { this.animated = on; if (on && strayKey) this.keys.push({ time: 105, value: this.value }); }; }
+  createRemoveKeyframeAction(t) { needLock(); return () => { this.keys = this.keys.filter((k) => k.time !== t.seconds); }; }
+  createAddKeyframeAction(k) { needLock(); return () => { this.keys = this.keys.filter((x) => x.time !== k.position.seconds); this.keys.push({ time: k.position.seconds, value: k.value.value }); }; }
+}
+class Comp {
+  constructor(m, d, params, attached = true) { Object.assign(this, { m, d, params, attached }); params.forEach((p) => (p.comp = this)); }
+  // Igual que en Premiere: un efecto que aún no está en un clip no da sus parámetros.
+  get getParamCount() { if (!this.attached) return undefined; return () => this.params.length; }
+  get getParam() { if (!this.attached) return undefined; return (i) => this.params[i]; }
+  async getMatchName() { return this.m; }
+  async getDisplayName() { return this.d; }
+}
+class Item {
+  constructor(start, end, inPoint, comps, speed = 1) { Object.assign(this, { start, end, inPoint, comps, speed }); }
+  async getStartTime() { return new Tick(this.start); }
+  async getEndTime() { return new Tick(this.end); }
+  async getInPoint() { return new Tick(this.inPoint); }
+  async getSpeed() { return this.speed; }
+  async getTrackIndex() { return this.track || 0; }
+  async getName() { return this.name || "clip"; }
+  async getProjectItem() { return { meta: this.meta, par: this.par || 1 }; }
+  createMoveAction(t) {
+    needLock();
+    return () => {
+      const moved = new Set();
+      const move = (it) => { if (!it || moved.has(it)) return; moved.add(it); it.start += t.seconds; it.end += t.seconds; move(it.linked); };
+      move(this);
+    };
+  }
+  async getComponentChain() {
+    return {
+      getComponentCount: () => this.comps.length,
+      getComponentAtIndex: (i) => this.comps[i],
+      createAppendComponentAction: (c) => { needLock(); return () => { c.attached = true; this.comps.push(c); }; },
+      createRemoveComponentAction: (c) => { needLock(); return () => { this.comps = this.comps.filter((x) => x !== c); }; },
+    };
+  }
+}
+class VideoClipTrackItem extends Item {}
+class AudioClipTrackItem extends Item {}
+
+const video = (o = {}) => new VideoClipTrackItem(10, 20, 100, [
+  new Comp("AE.ADBE Opacity", "Opacidad", [new Param("Opacidad", 100)]),
+  new Comp("AE.ADBE Motion", "Movimiento", [
+    new Param("Posición", new PointF(0.5, 0.5)), new Param("Escala", 100, o.animated), new Param("Escala de ancho", 100),
+    new Param(" ", o.uniform !== false), new Param("Rotación", 0)]),
+], o.speed);
+const blur = (id) => new Comp(id, id, [
+  new Param("Desenfoque", 0), new Param("Dimensiones", 1), new Param("Repetir píxeles", false), new Param(" ", 0), new Param("Centro", new PointF(0.5, 0.5)),
+], false);
+const audio = () => new AudioClipTrackItem(10, 20, 100, [
+  new Comp("Internal Volume Stereo", "Volumen", [new Param("Omitir", false), new Param("Nivel", Math.pow(10, -15 / 20))]),
+]);
+
+let selection = [], transactions = 0, playhead = 12, tracks = { video: [], audio: [] };
+const project = {
+  getActiveSequence: async () => ({
+    getSelection: async () => ({ getTrackItems: async () => selection }),
+    getPlayerPosition: async () => new Tick(playhead),
+    getFrameSize: async () => ({ width: 1920, height: 1080 }),
+    getTimebase: async () => "10160640000", // 25 fps
+    getVideoTrack: async (i) => ({ getTrackItems: () => (tracks.video[i] || []) }),
+    getAudioTrack: async (i) => ({ getTrackItems: () => (tracks.audio[i] || []) }),
+  }),
+  lockedAccess(cb) { locked = true; try { cb(); } finally { locked = false; } },
+  executeTransaction(cb) { const a = []; cb({ addAction: (x) => a.push(x) }); a.forEach((x) => x()); transactions++; return true; },
+};
+window.require = () => ({
+  Project: { getActiveProject: async () => project }, PointF, TickTime: Tick,
+  Constants: { TrackItemType: { CLIP: 1 } },
+  Metadata: { getProjectMetadata: async (pi) => pi.meta || "" },
+  ClipProjectItem: { cast: (pi) => ({ getFootageInterpretation: async () => ({ getPixelAspectRatio: () => pi.par }) }) }, VideoClipTrackItem, AudioClipTrackItem,
+  VideoFilterFactory: { getMatchNames: async () => ["AE.Blur"], getDisplayNames: async () => ["Desenfoque"], createComponent: async (id) => blur(id) },
+  AudioFilterFactory: { getDisplayNames: async () => ["Reverb"], createComponentByDisplayName: async (id, item) => { if (!item) throw new Error("falta el clip"); return new Comp(id, id, [new Param("Mezcla", 50)], false); } },
+});
+window.WebSocket = class { constructor() { this.readyState = 0; } };
+</script>
+<script src="../plugin/index.js"></script>
+<script>
+(async () => {
+  const out = [];
+  let failed = 0;
+  const near = (a, b) => Math.abs(a - b) < 1e-6;
+  const check = (name, ok, extra) => { if (!ok) failed++; out.push(`${ok ? "ok   " : "FALLO"} ${name}${ok ? "" : "  " + JSON.stringify(extra)}`); };
+  const set = (p, v) => ({ p, op: "set", v }), add = (p, v) => ({ p, op: "add", v });
+  const fails = async (f) => { try { await f(); return ""; } catch (e) { return e.message; } };
+  const motion = (c) => c.comps[1].params;
+
+  let a = video(), b = video();
+  selection = [a, b];
+  let r = await applyParams([set("scale", 120), set("opacity", 50), set("rotation", 5)]);
+  check("varios parámetros en varios clips", r.ok && [a, b].every((c) => motion(c)[1].value === 120 && c.comps[0].params[0].value === 50 && motion(c)[4].value === 5), r);
+  check("una sola transacción", transactions === 1, transactions);
+  r = await applyParams([add("scale", -10)]);
+  check("valor relativo", motion(a)[1].value === 110, r);
+  r = await applyParams([set("x", 480), add("y", 54)]);
+  check("posición en píxeles", near(motion(a)[0].value.x, 0.25) && near(motion(a)[0].value.y, 0.55), motion(a)[0].value);
+  await applyParams([set("opacity", 300)]);
+  check("opacidad limitada a 100", a.comps[0].params[0].value === 100);
+
+  const s = audio();
+  selection = [a, s];
+  r = await applyParams([set("volume", -6)]);
+  check("volumen absoluto", r.ok && near(rawToDb(s.comps[0].params[1].value), -6), r);
+  await applyParams([add("volume", 3)]);
+  check("volumen relativo", near(rawToDb(s.comps[0].params[1].value), -3));
+  check("0 dB", near(dbToRaw(0), 0.1778279410038923));
+  selection = [a];
+  check("volumen sin audio avisa", /no hay clips de audio/.test(await fails(() => applyParams([set("volume", -6)]))));
+
+  const k = video({ animated: true });
+  selection = [k];
+  r = await applyParams([set("scale", 150)]);
+  check("keyframe en el tiempo del clip", r.ok && motion(k)[1].keys.length === 1 && motion(k)[1].keys[0].time === 102 && motion(k)[1].keys[0].value === 150 && motion(k)[1].value === 100, motion(k)[1]);
+  playhead = 50;
+  check("animado con playhead fuera avisa", /playhead/.test(await fails(() => applyParams([set("scale", 1)]))));
+  playhead = 12;
+  selection = [video({ animated: true, speed: 2 })];
+  check("animado con velocidad avisa", /velocidad/.test(await fails(() => applyParams([set("scale", 1)]))));
+
+  const u = video({ uniform: false });
+  selection = [u];
+  await applyParams([set("scale", 80)]);
+  check("escala no uniforme cambia ambos", motion(u)[1].value === 80 && motion(u)[2].value === 80);
+
+  const range = (p, v, to) => ({ p, op: "set", v, to });
+  const keysOf = (p) => p.keys.map((x) => [x.time, x.value]).sort((m, n) => m[0] - n[0]);
+  const isRange = (p, from, to) => { const q = keysOf(p); return q.length === 2 && q[0][0] === 100 && near(q[1][0], 109.96) && near(q[0][1], from) && near(q[1][1], to); };
+
+  const z1 = video(), z2 = video();
+  selection = [z1, z2];
+  playhead = 50;
+  let n = transactions;
+  r = await applyParams([range("scale", 100, 120), range("rotation", 0, 3), set("opacity", 50)]);
+  check("rango de inicio a fin en varios clips, sin depender del playhead", r.ok && [z1, z2].every((c) => isRange(motion(c)[1], 100, 120) && isRange(motion(c)[4], 0, 3) && c.comps[0].params[0].value === 50), r);
+  check("rango en una sola transacción", transactions === n + 1, transactions - n);
+  motion(z1)[1].keys.push({ time: 104, value: 300 });
+  r = await applyParams([range("scale", 100, 150)]);
+  check("rango sustituye la animación anterior", r.ok && isRange(motion(z1)[1], 100, 150), keysOf(motion(z1)[1]));
+  const z3 = video();
+  selection = [z3];
+  strayKey = true;
+  r = await applyParams([range("scale", 100, 120)]);
+  strayKey = false;
+  check("elimina un keyframe sobrante", r.ok && /dos pasos/.test(r.message) && isRange(motion(z3)[1], 100, 120), r);
+  r = await applyParams([range("x", 960, 1152)]);
+  const pos = keysOf(motion(z3)[0]);
+  check("rango de posición conserva Y", r.ok && near(pos[0][1].x, 0.5) && near(pos[1][1].x, 0.6) && near(pos[1][1].y, 0.5), pos);
+  const c1 = video(), c2 = video();
+  motion(c2)[1].value = 80;
+  selection = [c1, c2];
+  r = await applyParams([range("scale", null, 120), range("x", null, 1152)]);
+  const posC2 = keysOf(motion(c2)[0]);
+  check("s to 120 parte de la escala de cada clip", r.ok && isRange(motion(c1)[1], 100, 120) && isRange(motion(c2)[1], 80, 120), r);
+  check("x to 1152 parte de la posición actual", near(posC2[0][1].x, 0.5) && near(posC2[1][1].x, 0.6), posC2);
+  motion(c1)[1].keys = [{ time: 100, value: 90 }, { time: 105, value: 200 }];
+  r = await applyParams([range("scale", null, 130)]);
+  check("si ya está animado parte del valor al inicio del clip", r.ok && isRange(motion(c1)[1], 90, 130), keysOf(motion(c1)[1]));
+  const va = audio();
+  selection = [va];
+  r = await applyParams([range("volume", -20, 0)]);
+  check("rango de volumen en dB", r.ok && isRange(va.comps[0].params[1], dbToRaw(-20), dbToRaw(0)), r);
+  selection = [video({ speed: 2 })];
+  check("rango con velocidad cambiada avisa", /velocidad/.test(await fails(() => applyParams([range("scale", 1, 2)]))));
+  playhead = 12;
+
+  // ---- gap ----
+  const clipAt = (Kind, start, end, track = 0) => { const c = new Kind(start, end, 0, []); c.track = track; return c; };
+  const layout = (linked) => {
+    const v = [[0, 2], [3, 5], [7, 8]].map(([x, y]) => clipAt(VideoClipTrackItem, x, y));
+    const au = [[0, 2], [3, 5], [7, 8]].map(([x, y]) => clipAt(AudioClipTrackItem, x, y));
+    if (linked) v.forEach((c, i) => { c.linked = au[i]; au[i].linked = c; });
+    tracks = { video: [v], audio: [au] };
+    return { v, au };
+  };
+  const spans = (list) => JSON.stringify(list.map((c) => [+c.start.toFixed(6), +c.end.toFixed(6)]));
+  let g = layout(true);
+  selection = [...g.v, ...g.au];
+  r = await closeGaps();
+  check("gap con video y audio enlazados", r.ok && !/dos pasos/.test(r.message) && spans(g.v) === "[[0,2],[2,4],[4,5]]" && spans(g.au) === "[[0,2],[2,4],[4,5]]", [r, spans(g.v), spans(g.au)]);
+  g = layout(false);
+  selection = [...g.v, ...g.au];
+  r = await closeGaps();
+  check("gap con audio sin enlazar", r.ok && spans(g.v) === "[[0,2],[2,4],[4,5]]" && spans(g.au) === "[[0,2],[2,4],[4,5]]", [r, spans(g.au)]);
+  g = layout(true);
+  selection = [g.v[0], g.v[2], g.au[0], g.au[2]];
+  check("gap no salta un clip sin seleccionar", /sin seleccionar/.test(await fails(() => closeGaps())) && spans(g.v) === "[[0,2],[3,5],[7,8]]");
+  g = layout(true);
+  selection = [g.v[0], g.au[0]];
+  check("gap sin huecos avisa", /No hay huecos/.test(await fails(() => closeGaps())));
+  g = layout(true);
+  const v2 = clipAt(VideoClipTrackItem, 5.5, 6.5, 1);
+  tracks.video[1] = [v2];
+  selection = [g.v[0], g.v[1], v2, g.au[0], g.au[1]];
+  r = await closeGaps();
+  check("gap con clips en varias pistas", r.ok && spans(g.v.slice(0, 2)) === "[[0,2],[2,4]]" && spans([v2]) === "[[4,5]]", spans([v2]));
+
+  // ---- fit ----
+  const f1 = video(), f2 = video(), f3 = video();
+  f1.meta = "<Column.Intrinsic.VideoInfo>3840 x 2160 (1.0)</Column.Intrinsic.VideoInfo>";
+  f2.meta = "<Column.Intrinsic.VideoInfo>1080 x 1920 (1.0)</Column.Intrinsic.VideoInfo>";
+  f3.name = "sin datos";
+  selection = [f1, f2, f3];
+  r = await applyFit();
+  check("fit calcula la escala de cada clip", near(motion(f1)[1].value, 50) && near(motion(f2)[1].value, 56.25) && motion(f3)[1].value === 100 && /sin datos: no pude leer/.test(r.message), [r, motion(f2)[1].value]);
+  const f4 = video();
+  f4.meta = "<x>VideoInfo>1440 x 1080 (1.3333)</x>";
+  f4.par = 4 / 3;
+  selection = [f4];
+  await applyFit();
+  check("fit tiene en cuenta píxeles no cuadrados", near(motion(f4)[1].value, 100), motion(f4)[1].value);
+
+  selection = [a, b, s];
+  const before = [a.comps.length, s.comps.length];
+  r = await applyEffect({ kind: "video", id: "AE.Blur", name: "Desenfoque" });
+  check("efecto de video solo en video", r.ok && a.comps.length === before[0] + 1 && s.comps.length === before[1], r);
+  await applyEffect({ kind: "audio", id: "Reverb", name: "Reverb" });
+  check("efecto de audio solo en audio", s.comps.length === before[1] + 1 && a.comps.length === before[0] + 1);
+  const fx = () => ({ kind: "video", id: "AE.Blur", name: "Desenfoque" });
+  const last = (c) => c.comps[c.comps.length - 1].params;
+  const e1 = video(), e2 = video();
+  selection = [e1, e2];
+  const base = e1.comps.length;
+  check("un efecto sin aplicar no da parámetros (como Premiere)", /not a function/.test(await fails(() => paramsOf(project, blur("x")))));
+  const desc = await describeEffect(fx());
+  check("Tab aplica el efecto a los clips y describe sus parámetros", e1.comps.length === base + 1 && e2.comps.length === base + 1 &&
+    JSON.stringify(desc.map((p) => [p.index, p.name, p.kind, p.value])) ===
+    JSON.stringify([[0, "Desenfoque", "number", 0], [1, "Dimensiones", "number", 1], [2, "Repetir píxeles", "bool", 0], [4, "Centro", "other", null]]), desc);
+  r = await applyEffect(fx(), [{ index: 0, kind: "number", v: 30 }, { index: 2, kind: "bool", v: 1 }], true);
+  check("Enter pone los valores en el efecto ya aplicado, sin duplicarlo", r.ok && e1.comps.length === base + 1 &&
+    [e1, e2].every((c) => last(c)[0].value === 30 && last(c)[2].value === true), r);
+  await describeEffect(fx());
+  r = await cancelPreview();
+  check("Esc quita el efecto de la vista previa", r.ok && e1.comps.length === base + 1 && e2.comps.length === base + 1, r);
+  check("cancelar sin vista previa no hace nada", (await cancelPreview()).ok && e1.comps.length === base + 1);
+  playhead = 50;
+  await describeEffect(fx());
+  r = await applyEffect(fx(), [{ index: 0, kind: "number", v: 0, to: 30 }], true);
+  check("rango en el efecto de la vista previa", r.ok && isRange(last(e1)[0], 0, 30) && e1.comps.length === base + 2, keysOf(last(e1)[0]));
+  playhead = 12;
+  r = await applyEffect(fx(), [{ index: 0, kind: "number", v: 25 }], true);
+  check("sin vista previa, Enter añade el efecto y pone el valor", r.ok && e1.comps.length === base + 3 && last(e1)[0].value === 25, r);
+  r = await applyEffect(fx(), []);
+  check("efecto sin valores", r.ok && e1.comps.length === base + 4, r);
+  selection = [s];
+  check("efecto de video sin clip de video avisa", /clip de video/.test(await fails(() => describeEffect(fx()))));
+  const audioCount = s.comps.length;
+  const descA = await describeEffect({ kind: "audio", id: "Reverb", name: "Reverb" });
+  check("describe efecto de audio", descA.length === 1 && descA[0].name === "Mezcla" && s.comps.length === audioCount + 1, descA);
+  await cancelPreview();
+  selection = [a, b, s];
+  const count = transactions;
+  const text = await diagnose();
+  check("diagnóstico lee y no modifica", /Escala/.test(text) && transactions === count, text);
+  selection = [];
+  check("sin selección avisa", /No hay clips/.test(await fails(() => applyParams([set("scale", 1)]))));
+
+  out.push(failed ? `${failed} fallo(s)` : "TODO OK");
+  document.getElementById("out").textContent = out.join("\n");
+})().catch((e) => { document.getElementById("out").textContent = "ERROR " + e.stack; });
+</script>
