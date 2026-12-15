@@ -346,6 +346,25 @@ namespace CoolConsole
         }
     }
 
+    // Decide cuándo se ha cerrado Premiere. Su proceso puede seguir en segundo plano
+    // después de cerrarse, así que cuenta la ventana y la conexión con el panel.
+    public class PremiereWatch
+    {
+        // Comprobaciones seguidas sin ventana antes de darlo por cerrado
+        // (al arrancar, Premiere pasa un momento sin ventana).
+        public const int MaxMisses = 4;
+        bool seen;
+        int misses;
+
+        public bool Closed(bool process, bool window, bool connected)
+        {
+            if (process && (window || connected)) { seen = true; misses = 0; return false; }
+            if (!seen) return false;
+            if (!process) return true;
+            return ++misses >= MaxMisses;
+        }
+    }
+
     public class PluginMessage
     {
         public List<EffectParam> @params { get; set; }

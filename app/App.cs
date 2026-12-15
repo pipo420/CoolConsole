@@ -48,7 +48,7 @@ namespace CoolConsole
         IntPtr foregroundHook;
         SearchWindow window;
         bool hotkeyOn;
-        bool premiereSeen;
+        readonly PremiereWatch premiere = new PremiereWatch();
         int nextId;
 
         [STAThread]
@@ -137,19 +137,18 @@ namespace CoolConsole
             server.Stop();
         }
 
-        static bool PremiereRunning()
-        {
-            var all = Process.GetProcesses();
-            bool running = all.Any(p => p.ProcessName.StartsWith("Adobe Premiere Pro"));
-            foreach (var p in all) p.Dispose();
-            return running;
-        }
-
         void CheckPremiere()
         {
-            if (PremiereRunning()) { premiereSeen = true; return; }
-            if (!premiereSeen) return;
-            Log("Premiere se cerró: CoolConsole se cierra");
+            bool process = false, window = false;
+            foreach (var p in Process.GetProcesses())
+                using (p)
+                {
+                    if (!p.ProcessName.StartsWith("Adobe Premiere Pro")) continue;
+                    process = true;
+                    if (p.MainWindowHandle != IntPtr.Zero) window = true;
+                }
+            if (!premiere.Closed(process, window, server.Connected)) return;
+            Log("Premiere se cerró: CoolConsole se cierra" + (process ? " (su proceso seguía en segundo plano)" : ""));
             app.Shutdown();
         }
 

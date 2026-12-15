@@ -80,6 +80,7 @@ static class Tests
 
         EffectTests();
         ServerTest();
+        WatchTests();
         Console.WriteLine(failed == 0 ? "TODO OK" : failed + " fallo(s)");
         return failed;
     }
@@ -97,6 +98,27 @@ static class Tests
         if (r.Error != null) return "error";
         if (r.Pending != null) return "pendiente:" + r.Pending;
         return string.Join(" ", r.Values.Select(v => v.index + "=" + v.v + (v.to == null ? "" : ">" + v.to)));
+    }
+
+    static void WatchTests()
+    {
+        var w = new PremiereWatch();
+        Check("cierre: espera si Premiere aún no se abrió", w.Closed(false, false, false), false);
+        Check("cierre: arrancando sin ventana", w.Closed(true, false, false), false);
+        Check("cierre: Premiere abierto", w.Closed(true, true, true), false);
+        Check("cierre: sin ventana pero conectado", w.Closed(true, false, true), false);
+        Check("cierre: el proceso terminó", w.Closed(false, false, false), true);
+
+        w = new PremiereWatch();
+        w.Closed(true, true, true);
+        for (int i = 1; i < PremiereWatch.MaxMisses; i++) Check("cierre: proceso colgado, espera " + i, w.Closed(true, false, false), false);
+        Check("cierre: proceso colgado, se cierra", w.Closed(true, false, false), true);
+
+        w = new PremiereWatch();
+        w.Closed(true, true, true);
+        w.Closed(true, false, false);
+        w.Closed(true, true, false);
+        for (int i = 1; i < PremiereWatch.MaxMisses; i++) Check("cierre: la ventana reinicia la cuenta " + i, w.Closed(true, false, false), false);
     }
 
     static void EffectTests()
