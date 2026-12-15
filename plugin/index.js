@@ -148,6 +148,19 @@ async function getClipSpan(item, frameTime) {
   return { first, last };
 }
 
+// Un clip muy largo con tramos muy cortos bloquearía Premiere.
+const MAX_KEYS = 2000;
+
+// Cuadros del clip, contados desde su inicio: 0 … total.
+async function getFrames(item, frameTime) {
+  const { first, last } = await getClipSpan(item, frameTime);
+  const step = ticks(frameTime);
+  return {
+    total: Math.round(ticks(last.subtract(first)) / step),
+    at: (frame) => first.add(ppro.TickTime.createWithTicks(String(Math.round(frame * step)))),
+  };
+}
+
 // ---------- Aplicar ----------
 
 function groupChanges(changes) {
@@ -156,7 +169,7 @@ function groupChanges(changes) {
     const key = c.p === "x" || c.p === "y" ? "position" : c.p;
     if (!PARAMS[key]) throw new Error(`Parámetro desconocido: ${c.p}`);
     if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push({ op: c.op, v: typeof c.v === "number" ? c.v : null, to: typeof c.to === "number" ? c.to : null, axis: c.p });
+    groups.get(key).push({ op: c.op, v: typeof c.v === "number" ? c.v : null, to: typeof c.to === "number" ? c.to : null, axis: c.p, rep: c.rep || null, every: c.every || 0 });
   }
   return groups;
 }
@@ -173,19 +186,74 @@ function nextValue(key, param, current, changes, frame) {
   return nextNumber(key, current, changes);
 }
 
+// ---------- Rangos y repeticiones ----------
+
+// Cuadros donde un cambio necesita keyframe.
+//   pong: 0, n, 2n…   loop: sube en n cuadros y en el siguiente vuelve a empezar.
+function keyFrames({ rep, every }, total) {
+  const frames = [0];
+  if (rep === "pong") for (let f = every; f < total; f += every) frames.push(f);
+  if (rep === "loop") {
+    for (let start = 0; start < total; start += every + 1) {
+      if (start) frames.push(start);
+      if (start + every < total) frames.push(start + every);
+    }
+  }
+  if (frames.length > MAX_KEYS) throw new Error("Son demasiados keyframes para este clip; usa más cuadros por tramo");
+  frames.push(total);
+  return frames;
+}
+
+// Avance del cambio en un cuadro: 0 = valor inicial, 1 = valor final.
+function progress({ rep, every }, frame, total) {
+  if (rep === "loop") return (frame % (every + 1)) / every;
+  if (rep === "pong") {
+    const phase = (frame % (2 * every)) / every;
+    return phase <= 1 ? phase : 2 - phase;
+  }
+  return frame / total;
+}
+
+// Valor actual en las unidades en las que se escribe el comando.
+function currentAmount(key, current, axis, frame) {
+  if (key === "volume") return Math.max(-60, rawToDb(current));
+  if (key !== "position") return current;
+  const xy = toXY(current);
+  const normalized = Math.abs(xy.x) <= 10 && Math.abs(xy.y) <= 10;
+  return xy[axis] * (normalized ? (axis === "x" ? frame.width : frame.height) : 1);
+}
+
+// Keyframes de uno o varios rangos sobre el mismo parámetro (x e y comparten posición).
+function rangeKeys(key, param, current, changes, frames, frame) {
+  const at = new Set();
+  for (const c of changes) if (c.to !== null) keyFrames(c, frames.total).forEach((f) => at.add(f));
+  return [...at].sort((a, b) => a - b).map((f) => {
+    const now = [];
+    for (const c of changes) {
+      const p = c.to === null ? 0 : progress(c, f, frames.total);
+      // En "s to 120" el valor inicial es el que ya tiene el clip.
+      if (p === 0 && c.v === null) continue;
+      const from = p === 0 || p === 1 || c.v !== null ? c.v : currentAmount(key, current, c.axis, frame);
+      now.push({ ...c, v: p === 0 ? from : p === 1 ? c.to : from + (c.to - from) * p });
+    }
+    return { time: frames.at(f), value: nextValue(key, param, current, now, frame) };
+  });
+}
+
+// Con "Escala uniforme" desactivada, el ancho es un parámetro aparte.
+async function scaleParams(found, time) {
+  const uniformParam = found.owner.params[3];
+  const uniform = uniformParam && (await uniformParam.getValueAtTime(time));
+  return uniform && uniform.value === false ? [found.param, found.owner.params[2]] : [found.param];
+}
+
 async function planParam(key, changes, components, clip, { playhead, frame, frameTime }) {
   const spec = PARAMS[key];
   const found = findParam(components, key);
   if (!found) throw new Error(`${spec.label}: no encontré ese parámetro en el clip`);
 
   const { time, inside } = await getClipTime(clip.item, playhead);
-  const targets = [found.param];
-
-  // Con "Escala uniforme" desactivada, el ancho es un parámetro aparte.
-  if (key === "scale" && found.owner.params[3]) {
-    const uniform = await found.owner.params[3].getValueAtTime(time);
-    if (uniform && uniform.value === false) targets.push(found.owner.params[2]);
-  }
+  const targets = key === "scale" ? await scaleParams(found, time) : [found.param];
 
   const range = changes.some((c) => c.to !== null);
   const writes = [];
@@ -199,15 +267,9 @@ async function planParam(key, changes, components, clip, { playhead, frame, fram
     }
     let keys;
     if (range) {
-      const { first, last } = await getClipSpan(clip.item, frameTime);
-      const { value: current } = await param.getValueAtTime(first);
-      // En "s to 120" el valor inicial es el que ya tiene el clip.
-      const starts = changes.filter((c) => c.v !== null);
-      const finals = changes.map((c) => (c.to === null ? c : { ...c, v: c.to }));
-      keys = [
-        { time: first, value: nextValue(key, param, current, starts, frame) },
-        { time: last, value: nextValue(key, param, current, finals, frame) },
-      ];
+      const frames = await getFrames(clip.item, frameTime);
+      const { value: current } = await param.getValueAtTime(frames.at(0));
+      keys = rangeKeys(key, param, current, changes, frames, frame);
     } else {
       if (animated && !inside) throw new Error(`${spec.label}: está animada y el playhead no está sobre el clip`);
       const { value: current } = await param.getValueAtTime(time);
@@ -226,9 +288,14 @@ function addKeyframe(compound, param, { time, value }) {
   compound.addAction(param.createAddKeyframeAction(keyframe));
 }
 
-// Un rango sustituye la animación anterior: estos son los keyframes que sobran.
-function staleKeyframes(write) {
-  return write.param.getKeyframeListAsTickTimes().filter((t) => !write.keys.some((k) => sameTime(k.time, t)));
+// Un rango sustituye la animación anterior: `stale` son los keyframes que sobran y
+// `missing` los que faltan. Los tiempos se leen una sola vez: puede haber cientos.
+function compareKeyframes(write) {
+  const times = write.param.getKeyframeListAsTickTimes();
+  const now = times.map((t) => t.seconds);
+  const wanted = write.keys.map((k) => k.time.seconds);
+  const absent = (list, s) => !list.some((x) => Math.abs(x - s) < 0.005);
+  return { stale: times.filter((t, i) => absent(wanted, now[i])), missing: write.keys.filter((k, i) => absent(now, wanted[i])) };
 }
 
 function addWrite(compound, write) {
@@ -237,7 +304,7 @@ function addWrite(compound, write) {
     compound.addAction(param.createSetValueAction(param.createKeyframe(keys[0].value), true));
     return;
   }
-  const stale = write.range && write.animated ? staleKeyframes(write) : [];
+  const stale = write.range && write.animated ? compareKeyframes(write).stale : [];
   if (!write.animated) compound.addAction(param.createSetTimeVaryingAction(true));
   for (const key of keys) addKeyframe(compound, param, key);
   for (const time of stale) compound.addAction(param.createRemoveKeyframeAction(time, true));
@@ -249,9 +316,7 @@ function settleRanges(project, writes) {
   const fixes = [];
   project.lockedAccess(() => {
     for (const write of writes.filter((w) => w.range)) {
-      const times = write.param.getKeyframeListAsTickTimes();
-      const missing = write.keys.filter((k) => !times.some((t) => sameTime(t, k.time)));
-      const stale = staleKeyframes(write);
+      const { missing, stale } = compareKeyframes(write);
       if (missing.length || stale.length) fixes.push({ param: write.param, missing, stale });
     }
   });
@@ -281,7 +346,9 @@ function runTransaction(project, label, build) {
 
 async function wasWritten(write) {
   const close = (a, b) => Math.abs(a - b) <= 0.001 * Math.max(1, Math.abs(b));
-  for (const key of write.keys) {
+  // Con muchos keyframes basta una muestra; abajo se comprueba que estén todos.
+  const step = Math.ceil(write.keys.length / 20);
+  for (const key of write.keys.filter((k, i) => i % step === 0 || i === write.keys.length - 1)) {
     const { value } = await write.param.getValueAtTime(key.time);
     if (typeof key.value === "number") {
       if (!close(value, key.value)) return false;
@@ -295,14 +362,28 @@ async function wasWritten(write) {
   return !write.range || write.param.getKeyframeListAsTickTimes().length === write.keys.length;
 }
 
-// `changesFor` permite valores distintos por clip (lo usa "fit").
+const getFrameTime = async (sequence) => ppro.TickTime.createWithTicks(String(await sequence.getTimebase()));
+
+// Escribe los valores y anota en `problems` los que Premiere no aceptó.
+async function commit(project, writes, label, problems) {
+  runTransaction(project, label, (compound) => {
+    for (const write of writes) addWrite(compound, write);
+  });
+  const settled = settleRanges(project, writes);
+  for (const write of writes) {
+    if (!(await wasWritten(write))) problems.push(`${write.label}: el valor final no coincide con el pedido`);
+  }
+  return settled;
+}
+
+// `changesFor` permite valores distintos por clip (lo usan "fit" y "fill").
 async function applyParams(changes, changesFor = null) {
   const { project, sequence, clips } = await getContext();
   const groups = groupChanges(changes);
   const timing = {
     playhead: await sequence.getPlayerPosition(),
     frame: await sequence.getFrameSize(),
-    frameTime: ppro.TickTime.createWithTicks(String(await sequence.getTimebase())),
+    frameTime: await getFrameTime(sequence),
   };
 
   const writes = [];
@@ -342,18 +423,11 @@ async function applyParams(changes, changesFor = null) {
   }
   if (!writes.length) throw new Error([...new Set(problems)].join("\n"));
 
-  runTransaction(project, "CoolConsole: cambiar parámetros", (compound) => {
-    for (const write of writes) addWrite(compound, write);
-  });
-  const settled = settleRanges(project, writes);
-
-  for (const write of writes) {
-    if (!(await wasWritten(write))) problems.push(`${write.label}: el valor final no coincide con el pedido`);
-  }
+  const settled = await commit(project, writes, "CoolConsole: cambiar parámetros", problems);
   return report(`Cambios aplicados a ${touched} clip(s)${settled ? " (en dos pasos)" : ""}`, problems);
 }
 
-// ---------- fit: escala para que el clip quepa en el cuadro ----------
+// ---------- fit y fill: escala para que el clip quepa en el cuadro o lo llene ----------
 
 // Tamaño original del video, de los metadatos del proyecto ("1920 x 1080 (1.0)").
 async function mediaSize(item) {
@@ -382,15 +456,253 @@ async function mediaSize(item) {
   return { width: width * aspect, height };
 }
 
-async function fitScale(item, frame) {
+// fit usa el lado que llega antes al borde; fill, el que llega después (recorta lo que sobra).
+async function frameScale(item, frame, fill) {
   const size = await mediaSize(item);
-  return Math.min(frame.width / size.width, frame.height / size.height) * 100;
+  const pick = fill ? Math.max : Math.min;
+  return pick(frame.width / size.width, frame.height / size.height) * 100;
 }
 
-async function applyFit() {
+async function applyFit(fill = false) {
   return applyParams([{ p: "scale", op: "set", v: 100 }], async (clip, timing) => [
-    { p: "scale", op: "set", v: await fitScale(clip.item, timing.frame) },
+    { p: "scale", op: "set", v: await frameScale(clip.item, timing.frame, fill) },
   ]);
+}
+
+// ---------- fade, pop y shake: animaciones hechas con keyframes ----------
+
+const numberAt = async (param, time) => {
+  const { value } = await param.getValueAtTime(time);
+  if (typeof value !== "number") throw new Error(`Valor inesperado en "${param.displayName}"`);
+  return value;
+};
+
+const isZero = (value) => Math.abs(value) < 1e-5;
+
+// Keyframes que ya tiene el parámetro, con el cuadro del clip donde está cada uno.
+async function existingKeys(param, frames, frameTime) {
+  if (!param.isTimeVarying()) return [];
+  const start = ticks(frames.at(0));
+  const keys = [];
+  for (const time of param.getKeyframeListAsTickTimes()) {
+    keys.push({ frame: Math.round((ticks(time) - start) / ticks(frameTime)), value: await numberAt(param, time) });
+  }
+  return keys.sort((a, b) => a.frame - b.frame);
+}
+
+// Recorre los clips, reúne lo que hay que escribir en cada uno y lo aplica de una vez.
+async function animateClips(label, media, plan) {
+  const { project, sequence, clips } = await getContext();
+  const targets = clips.filter((clip) => media.includes(clip.media));
+  if (!targets.length) throw new Error("No hay clips de video seleccionados");
+  const frameTime = await getFrameTime(sequence);
+  const writes = [];
+  const problems = [];
+  let touched = 0;
+  for (const clip of targets) {
+    try {
+      await checkAnimatable(clip.item);
+      const frames = await getFrames(clip.item, frameTime);
+      writes.push(...(await plan(clip, frames, await readComponents(project, clip.item), frameTime)));
+      touched++;
+    } catch (err) {
+      problems.push(err.message);
+    }
+  }
+  if (!writes.length) throw new Error([...new Set(problems)].join("\n"));
+  await commit(project, writes, `CoolConsole: ${label}`, problems);
+  return { project, writes, problems, touched };
+}
+
+// fade: opacidad en video y volumen en audio, entre 0 y el valor que ya tiene el clip.
+// Un fade anterior se reconoce para cambiarlo, o para sumar la salida a la entrada.
+async function applyFade(side, amount) {
+  const { problems, touched } = await animateClips("fade", ["video", "audio"], async (clip, frames, components, frameTime) => {
+    const key = clip.media === "video" ? "opacity" : "volume";
+    const { label } = PARAMS[key];
+    const found = findParam(components, key);
+    if (!found) throw new Error(`${label}: no encontré ese parámetro en el clip`);
+    const { param } = found;
+
+    let base;
+    let fadeIn = 0;
+    let fadeOut = 0;
+    const old = await existingKeys(param, frames, frameTime);
+    if (old.length) {
+      const [head, tail] = [old[0], old[old.length - 1]];
+      const hasIn = isZero(head.value);
+      const hasOut = isZero(tail.value);
+      base = Math.max(...old.map((k) => k.value));
+      const flat = old.slice(hasIn ? 1 : 0, hasOut ? -1 : undefined).every((k) => Math.abs(k.value - base) < 1e-6);
+      if (!(hasIn || hasOut) || !flat || !base || old.length > 4) throw new Error(`${label}: ya está animada; quita sus keyframes para usar fade`);
+      if (hasIn) fadeIn = old[1].frame - head.frame;
+      if (hasOut) fadeOut = tail.frame - old[old.length - 2].frame;
+    } else base = await numberAt(param, frames.at(0));
+    if (!(base > 0)) throw new Error(`${label}: está en cero, no hay nada que desvanecer`);
+
+    if (side !== "out") fadeIn = amount;
+    if (side !== "in") fadeOut = amount;
+    if (fadeIn && fadeOut && frames.total < 2) throw new Error("El clip es demasiado corto para el fade");
+    // En clips cortos, los fades se reparten lo que hay.
+    const room = frames.total / (fadeIn + fadeOut);
+    if (room < 1) {
+      fadeIn = fadeIn && Math.max(1, Math.round(fadeIn * room));
+      fadeOut = fadeOut && frames.total - fadeIn;
+    }
+
+    const values = new Map();
+    if (fadeIn) values.set(0, 0).set(fadeIn, base);
+    if (fadeOut) values.set(frames.total - fadeOut, base).set(frames.total, 0);
+    const keys = [...values].map(([frame, value]) => ({ time: frames.at(frame), value }));
+    return [{ param, keys, range: true, animated: param.isTimeVarying(), label }];
+  });
+  return report(`Fade aplicado a ${touched} clip(s)`, problems);
+}
+
+const POP_OVERSHOOT = 1.1;
+
+// pop: la escala entra desde 0, se pasa un 10 % y se asienta en la que ya tenía el clip.
+async function applyPop(amount) {
+  const { project, writes, problems, touched } = await animateClips("pop", ["video"], async (clip, frames, components, frameTime) => {
+    const found = findParam(components, "scale");
+    if (!found) throw new Error("Escala: no encontré ese parámetro en el clip");
+    const length = Math.min(amount, frames.total);
+    if (length < 2) throw new Error("El clip es demasiado corto para pop");
+    const peak = Math.min(length - 1, Math.max(1, Math.round(length * 0.6)));
+    const result = [];
+    for (const param of await scaleParams(found, frames.at(0))) {
+      const old = await existingKeys(param, frames, frameTime);
+      let base;
+      if (old.length) {
+        // Solo se reemplaza un pop anterior, no otra animación.
+        const isPop = old.length === 3 && isZero(old[0].value) && Math.abs(old[1].value - old[2].value * POP_OVERSHOOT) < 0.01;
+        if (!isPop) throw new Error("Escala: ya está animada; quita sus keyframes para usar pop");
+        base = old[2].value;
+      } else base = await numberAt(param, frames.at(0));
+      if (!(base > 0)) throw new Error("Escala: está en cero");
+      const keys = [[0, 0], [peak, base * POP_OVERSHOOT], [length, base]].map(([frame, value]) => ({ time: frames.at(frame), value }));
+      result.push({ param, keys, range: true, animated: param.isTimeVarying(), label: "Escala" });
+    }
+    return result;
+  });
+  // Si Premiere no deja suavizarlos, el pop queda igual pero con keyframes lineales.
+  let smooth = true;
+  try {
+    const mode = ppro.Keyframe.INTERPOLATION_MODE_BEZIER;
+    runTransaction(project, "CoolConsole: suavizar pop", (compound) => {
+      for (const { param, keys } of writes) {
+        for (const { time } of keys.slice(1)) compound.addAction(param.createSetInterpolationAtKeyframeAction(time, mode, true));
+      }
+    });
+  } catch (err) {
+    smooth = false;
+  }
+  return report(`Pop aplicado a ${touched} clip(s)${smooth ? "" : " (sin suavizar)"}`, problems);
+}
+
+// El nombre visible depende del idioma; el identificador no.
+async function findTransform() {
+  const ids = await ppro.VideoFilterFactory.getMatchNames();
+  const id = ids.find((x) => /ADBE Geometry2$/i.test(x)) || ids.find((x) => /ADBE Geometry$/i.test(x));
+  if (!id) throw new Error("No encontré el efecto Transform en Premiere");
+  return { kind: "video", id, name: "Transform" };
+}
+
+// Parámetros de Transform: los puntos son ancla y posición; las escalas, los 100 que les siguen.
+async function transformParams(project, component, time) {
+  const params = paramsOf(project, component);
+  const values = [];
+  for (const param of params) {
+    try {
+      values.push((await param.getValueAtTime(time)).value);
+    } catch (err) {
+      values.push(null);
+    }
+  }
+  const points = values.map((v, i) => (toXY(v) ? i : -1)).filter((i) => i >= 0);
+  if (points.length < 2) throw new Error("No reconocí los parámetros de Transform");
+  const scales = [];
+  for (let i = points[1] + 1; i < values.length; i++) {
+    if (typeof values[i] !== "number") continue;
+    if (values[i] < 100 || scales.length === 2) break;
+    scales.push(params[i]);
+  }
+  if (!scales.length) throw new Error("No reconocí la escala de Transform");
+  return { position: params[points[1]], center: toXY(values[points[0]]), scales };
+}
+
+const SHAKE_PER_SECOND = 15;
+
+// shake: pequeños movimientos al azar en un efecto Transform aparte, para no tocar
+// la posición del clip. La intensidad 10 mueve hasta un 1 % del alto del cuadro.
+async function applyShake(amount) {
+  const { project, sequence, clips } = await getContext();
+  const targets = clips.filter((clip) => clip.media === "video");
+  if (!targets.length) throw new Error("No hay clips de video seleccionados");
+  const effect = await findTransform();
+  const frameTime = await getFrameTime(sequence);
+  const size = await sequence.getFrameSize();
+  const every = Math.max(2, Math.round(1 / frameTime.seconds / SHAKE_PER_SECOND));
+  const reach = { x: ((amount / 1000) * size.height) / size.width, y: amount / 1000 };
+  const problems = [];
+
+  const plans = [];
+  for (const clip of targets) {
+    try {
+      const frames = await getFrames(clip.item, frameTime);
+      if (frames.total / every > MAX_KEYS) throw new Error("El clip es demasiado largo para shake; córtalo en partes");
+      plans.push({ item: clip.item, frames, index: await findShake(project, clip.item, effect, frames, every) });
+    } catch (err) {
+      problems.push(err.message);
+    }
+  }
+  if (!plans.length) throw new Error([...new Set(problems)].join("\n"));
+
+  const fresh = plans.filter((p) => p.index < 0);
+  if (fresh.length) {
+    const added = await appendEffect(project, effect, fresh);
+    fresh.forEach((p, i) => (p.index = added[i].index));
+  }
+  try {
+    const writes = [];
+    for (const { item, frames, index } of plans) {
+      const { component } = await componentAt(project, item, index);
+      if (!component) throw new Error("No encontré el efecto Transform en el clip");
+      const { position, center, scales } = await transformParams(project, component, frames.at(0));
+      // Como en Movimiento, puede venir normalizada (0,5 = centro) o en píxeles.
+      const unit = Math.abs(center.x) <= 10 && Math.abs(center.y) <= 10 ? { x: 1, y: 1 } : { x: center.x * 2, y: center.y * 2 };
+      const random = () => Math.random() * 2 - 1;
+      const keys = [];
+      for (let f = 0; f <= frames.total; f += every) {
+        keys.push({ time: frames.at(f), value: new ppro.PointF(center.x + random() * reach.x * unit.x, center.y + random() * reach.y * unit.y) });
+      }
+      writes.push({ param: position, keys, range: true, animated: position.isTimeVarying(), label: "Transform" });
+      // Se amplía lo justo para que no asomen los bordes.
+      const cover = 100 * (1 + 2 * Math.max(reach.x, reach.y));
+      for (const param of scales) writes.push({ param, keys: [{ time: frames.at(0), value: cover }], range: false, animated: param.isTimeVarying(), label: "Transform" });
+    }
+    await commit(project, writes, "CoolConsole: shake", problems);
+  } catch (err) {
+    if (fresh.length) await removeInstances(project, fresh, "CoolConsole: quitar shake");
+    throw err;
+  }
+  return report(`Shake aplicado a ${plans.length} clip(s)`, problems);
+}
+
+// Posición del Transform que dejó un shake anterior, o -1. Se reconoce por sus keyframes
+// a intervalos iguales desde el inicio; así no se toca un Transform puesto a mano.
+async function findShake(project, item, effect, frames, every) {
+  const components = await readComponents(project, item);
+  for (let i = components.length - 1; i >= 0; i--) {
+    if (components[i].matchName !== effect.id) continue;
+    const isShake = components[i].params.some((param) => {
+      if (!param.isTimeVarying()) return false;
+      const times = param.getKeyframeListAsTickTimes();
+      return times.length === Math.floor(frames.total / every) + 1 && times.length > 2 && times.every((t, k) => sameTime(t, frames.at(k * every)));
+    });
+    if (isShake) return i;
+  }
+  return -1;
 }
 
 // ---------- gap: cierra los huecos entre los clips seleccionados ----------
@@ -591,6 +903,27 @@ async function cancelPreview() {
   return report(`${effect.name} quitado`, []);
 }
 
+// Flechas izquierda y derecha: cambia un valor del efecto que está en vista previa.
+// Devuelve el valor que quedó, porque Premiere puede limitarlo.
+async function nudgeParam(index, kind, v) {
+  if (!preview) throw new Error("El efecto ya no está en vista previa");
+  const project = await ppro.Project.getActiveProject();
+  const writes = [];
+  for (const instance of preview.instances) {
+    const { component } = await componentAt(project, instance.item, instance.index);
+    if (!component) throw new Error("No encontré el efecto en el clip");
+    writes.push(...effectWrites(paramsOf(project, component), [{ index, kind, v }], { first: await instance.item.getInPoint() }));
+  }
+  let problem = null;
+  try {
+    runTransaction(project, `CoolConsole: ajustar ${writes[0].label}`, (compound) => writes.forEach((w) => addWrite(compound, w)));
+  } catch (err) {
+    problem = err.message || String(err);
+  }
+  const now = (await writes[0].param.getValueAtTime(writes[0].keys[0].time)).value;
+  return { value: typeof now === "boolean" ? Number(now) : now, problem };
+}
+
 // Valores elegidos en la barra, como escrituras sobre los parámetros del efecto.
 function effectWrites(params, values, span) {
   return values.map((v) => {
@@ -636,7 +969,7 @@ async function applyEffect(effect, values = [], fromPreview = false) {
     instances = await appendEffect(project, effect, context.targets);
   }
   preview = null;
-  const frameTime = animates ? ppro.TickTime.createWithTicks(String(await sequence.getTimebase())) : null;
+  const frameTime = animates ? await getFrameTime(sequence) : null;
   if (!values.length) return report(`${effect.name} aplicado a ${instances.length} clip(s)`, []);
 
   const writes = [];
@@ -741,17 +1074,30 @@ async function handleMessage(data) {
     }
     return;
   }
+  if (request.type === "nudge") {
+    try {
+      const { value, problem } = await nudgeParam(request.index, request.kind, request.v);
+      send({ type: "nudged", id: request.id, ok: !problem, message: problem || "", index: request.index, value });
+    } catch (err) {
+      send({ type: "nudged", id: request.id, ok: false, message: String((err && err.message) || err), index: request.index });
+    }
+    return;
+  }
   let result;
   try {
     if (request.type === "params") result = await applyParams(request.changes);
     else if (request.type === "effect") result = await applyEffect(request.effect, request.values || [], !!request.fromPreview);
     else if (request.type === "cancel") result = await cancelPreview();
     else if (request.type === "command" && request.name === "fit") result = await applyFit();
+    else if (request.type === "command" && request.name === "fill") result = await applyFit(true);
     else if (request.type === "command" && request.name === "gap") result = await closeGaps();
+    else if (request.type === "command" && request.name === "fade") result = await applyFade(request.side, request.amount);
+    else if (request.type === "command" && request.name === "pop") result = await applyPop(request.amount);
+    else if (request.type === "command" && request.name === "shake") result = await applyShake(request.amount);
     else if (request.type === "diagnose") {
       send({ type: "diagnosis", text: await diagnose() });
       result = { ok: true, message: "Diagnóstico guardado" };
-    } else result = { ok: false, message: `Orden desconocida: ${request.type}` };
+    } else result = { ok: false, message: `Orden desconocida: ${request.name || request.type}. Actualiza el plugin` };
   } catch (err) {
     result = { ok: false, message: String((err && err.message) || err) };
   }

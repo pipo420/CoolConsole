@@ -27,6 +27,12 @@ class Param {
     const v = key ? key.value : this.value;
     return { value: v instanceof PointF ? [v.x, v.y] : v };
   }
+  createSetInterpolationAtKeyframeAction(t, mode) {
+    needLock();
+    const key = this.keys.find((k) => k.time === t.seconds);
+    if (!key) throw new Error("no hay keyframe en ese tiempo");
+    return () => { key.mode = mode; };
+  }
   getKeyframeListAsTickTimes() { return this.keys.map((k) => new Tick(k.time)); }
   createKeyframe(v) {
     if (typeof v === "number" !== (typeof this.value === "number")) throw new Error("tipo incorrecto");
@@ -83,6 +89,10 @@ const video = (o = {}) => new VideoClipTrackItem(10, 20, 100, [
 const blur = (id) => new Comp(id, id, [
   new Param("Desenfoque", 0), new Param("Dimensiones", 1), new Param("Repetir píxeles", false), new Param(" ", 0), new Param("Centro", new PointF(0.5, 0.5)),
 ], false);
+const transform = (id) => new Comp(id, "Transformar", [
+  new Param("Ancla", new PointF(0.5, 0.5)), new Param("Posición", new PointF(0.5, 0.5)), new Param("Uniforme", true), new Param("Alto", 100), new Param("Ancho", 100),
+  new Param("Sesgo", 0), new Param("Eje", 0), new Param("Rotación", 0), new Param("Opacidad", 100),
+], false);
 const audio = () => new AudioClipTrackItem(10, 20, 100, [
   new Comp("Internal Volume Stereo", "Volumen", [new Param("Omitir", false), new Param("Nivel", Math.pow(10, -15 / 20))]),
 ]);
@@ -102,10 +112,11 @@ const project = {
 };
 window.require = () => ({
   Project: { getActiveProject: async () => project }, PointF, TickTime: Tick,
+  Keyframe: { INTERPOLATION_MODE_BEZIER: 5 },
   Constants: { TrackItemType: { CLIP: 1 } },
   Metadata: { getProjectMetadata: async (pi) => pi.meta || "" },
   ClipProjectItem: { cast: (pi) => ({ getFootageInterpretation: async () => ({ getPixelAspectRatio: () => pi.par }) }) }, VideoClipTrackItem, AudioClipTrackItem,
-  VideoFilterFactory: { getMatchNames: async () => ["AE.Blur"], getDisplayNames: async () => ["Desenfoque"], createComponent: async (id) => blur(id) },
+  VideoFilterFactory: { getMatchNames: async () => ["AE.Blur", "AE.ADBE Geometry2"], getDisplayNames: async () => ["Desenfoque", "Transformar"], createComponent: async (id) => (/Geometry/.test(id) ? transform(id) : blur(id)) },
   AudioFilterFactory: { getDisplayNames: async () => ["Reverb"], createComponentByDisplayName: async (id, item) => { if (!item) throw new Error("falta el clip"); return new Comp(id, id, [new Param("Mezcla", 50)], false); } },
 });
 window.WebSocket = class { constructor() { this.readyState = 0; } };
@@ -244,6 +255,101 @@ window.WebSocket = class { constructor() { this.readyState = 0; } };
   selection = [f4];
   await applyFit();
   check("fit tiene en cuenta píxeles no cuadrados", near(motion(f4)[1].value, 100), motion(f4)[1].value);
+
+  // ---- fill ----
+  f3.meta = "<x>VideoInfo>1920 x 800 (1.0)</x>";
+  selection = [f1, f2, f3, f4];
+  r = await applyFit(true);
+  check("fill llena el cuadro en cada clip", r.ok && near(motion(f1)[1].value, 50) && near(motion(f2)[1].value, 1920 / 1080 * 100) && near(motion(f3)[1].value, 135) && near(motion(f4)[1].value, 100), [r, motion(f2)[1].value, motion(f3)[1].value]);
+  selection = [f2];
+  await handleMessage(JSON.stringify({ type: "command", id: 901, name: "fit" }));
+  const afterFit = motion(f2)[1].value;
+  await handleMessage(JSON.stringify({ type: "command", id: 902, name: "fill" }));
+  check("las órdenes fit y fill llegan al plugin", near(afterFit, 56.25) && near(motion(f2)[1].value, 1920 / 1080 * 100), [afterFit, motion(f2)[1].value]);
+
+  // ---- loop y pong (25 fps, clip de 10 s: cuadros 0 a 249) ----
+  const rep = (p, v, to, kind, every) => ({ p, op: "set", v, to, rep: kind, every });
+  const byFrame = (p) => p.keys.map((x) => [Math.round((x.time - 100) * 25), +(+x.value).toFixed(4)]).sort((m, q) => m[0] - q[0]);
+  const l1 = video();
+  selection = [l1];
+  r = await applyParams([rep("scale", 50, 100, "pong", 15), rep("rotation", 0, 15, "loop", 20), set("opacity", 50)]);
+  let kf = byFrame(motion(l1)[1]);
+  check("pong alterna cada 15 cuadros", r.ok && JSON.stringify(kf.slice(0, 4)) === "[[0,50],[15,100],[30,50],[45,100]]" && kf.length === 18 && kf[17][0] === 249 && near(kf[17][1], 80), [r, kf]);
+  kf = byFrame(motion(l1)[4]);
+  check("loop salta al inicio en el cuadro siguiente", JSON.stringify(kf.slice(0, 5)) === "[[0,0],[20,15],[21,0],[41,15],[42,0]]" && kf[kf.length - 1][0] === 249, kf);
+  check("el valor fijo no se repite", l1.comps[0].params[0].value === 50 && !l1.comps[0].params[0].animated);
+  r = await applyParams([rep("scale", null, 70, "loop", 100)]);
+  kf = byFrame(motion(l1)[1]);
+  check("repetir reemplaza los keyframes y parte del valor actual", r.ok && JSON.stringify(kf) === "[[0,50],[100,70],[101,50],[201,70],[202,50],[249,59.4]]", kf);
+  const l2 = video();
+  selection = [l2];
+  r = await applyParams([rep("x", 960, 1152, "pong", 100), rep("y", 540, 648, "loop", 150)]);
+  const xy = motion(l2)[0].keys.map((x) => [Math.round((x.time - 100) * 25), +x.value.x.toFixed(3), +x.value.y.toFixed(3)]).sort((m, q) => m[0] - q[0]);
+  check("x e y con repeticiones distintas", r.ok && JSON.stringify(xy) === "[[0,0.5,0.5],[100,0.6,0.567],[150,0.55,0.6],[151,0.549,0.5],[200,0.5,0.533],[249,0.549,0.565]]", xy);
+  const l3 = audio();
+  selection = [l3];
+  r = await applyParams([rep("volume", null, -20, "pong", 50)]);
+  check("pong de volumen desde el actual", r.ok && near(rawToDb(l3.comps[0].params[1].keys[1].value), -20), r);
+  selection = [video({ speed: 2 })];
+  check("pong con velocidad cambiada avisa", /velocidad/.test(await fails(() => applyParams([rep("scale", 1, 2, "pong", 5)]))));
+
+  // ---- fade ----
+  const fv = video(), fa = audio();
+  fv.comps[0].params[0].value = 80;
+  const level = fa.comps[0].params[1].value;
+  selection = [fv, fa];
+  r = await applyFade("both", 10);
+  check("fade entra y sale respetando el valor del clip", r.ok && JSON.stringify(byFrame(fv.comps[0].params[0])) === "[[0,0],[10,80],[239,80],[249,0]]" && near(fa.comps[0].params[1].keys[1].value, level), [r, byFrame(fv.comps[0].params[0])]);
+  r = await applyFade("out", 25);
+  check("fade out cambia solo la salida", r.ok && JSON.stringify(byFrame(fv.comps[0].params[0])) === "[[0,0],[10,80],[224,80],[249,0]]", byFrame(fv.comps[0].params[0]));
+  const fi = video();
+  selection = [fi];
+  await applyFade("in", 20);
+  check("fade in solo entra", JSON.stringify(byFrame(fi.comps[0].params[0])) === "[[0,0],[20,100]]", byFrame(fi.comps[0].params[0]));
+  fi.end = 10.48;
+  fi.comps[0].params[0] = new Param("Opacidad", 100);
+  r = await applyFade("both", 10);
+  check("fade se acorta en clips cortos", r.ok && JSON.stringify(byFrame(fi.comps[0].params[0])) === "[[0,0],[6,100],[11,0]]", [r, byFrame(fi.comps[0].params[0])]);
+  const fz = video();
+  selection = [fz];
+  await applyParams([range("opacity", 20, 60)]);
+  check("fade no pisa otra animación", /ya está animada/.test(await fails(() => applyFade("both", 10))) && fz.comps[0].params[0].keys.length === 2);
+
+  // ---- pop ----
+  const p1 = video();
+  motion(p1)[1].value = 50;
+  selection = [p1];
+  r = await applyPop(10);
+  check("pop termina en la escala del clip y se suaviza", r.ok && !/sin suavizar/.test(r.message) && JSON.stringify(byFrame(motion(p1)[1])) === "[[0,0],[6,55],[10,50]]" && motion(p1)[1].keys[2].mode === 5, [r, motion(p1)[1].keys]);
+  r = await applyPop(20);
+  check("pop reemplaza al pop anterior", r.ok && JSON.stringify(byFrame(motion(p1)[1])) === "[[0,0],[12,55],[20,50]]", byFrame(motion(p1)[1]));
+  selection = [l1];
+  check("pop no pisa otra animación", /ya está animada/.test(await fails(() => applyPop(10))));
+
+  // ---- shake ----
+  const s1 = video();
+  selection = [s1];
+  r = await applyShake(10);
+  const tr = s1.comps[2];
+  const far = () => Math.max(...tr.params[1].keys.map((q) => Math.abs(q.value.y - 0.5)));
+  check("shake mueve un Transform aparte", r.ok && s1.comps.length === 3 && tr.params[1].keys.length === 125 && far() <= 0.01 && motion(s1)[0].value.x === 0.5 && !motion(s1)[0].animated, [r, tr.params[1].keys.length]);
+  check("shake amplía para tapar los bordes", near(tr.params[3].value, 102) && tr.params[8].value === 100, tr.params.map((q) => q.value));
+  r = await applyShake(40);
+  check("repetir shake no acumula efectos", r.ok && s1.comps.length === 3 && near(tr.params[3].value, 108) && far() > 0.01 && far() <= 0.04, [r, s1.comps.length]);
+  selection = [audio()];
+  check("shake sin video avisa", /video/.test(await fails(() => applyShake(10))));
+
+  // ---- flechas ----
+  const n1 = video(), n2 = video();
+  selection = [n1, n2];
+  await describeEffect({ kind: "video", id: "AE.Blur", name: "Desenfoque" });
+  let nr = await nudgeParam(0, "number", 7);
+  check("las flechas cambian el efecto en todos los clips", nr.value === 7 && !nr.problem && n1.comps[2].params[0].value === 7 && n2.comps[2].params[0].value === 7, nr);
+  nr = await nudgeParam(2, "bool", 1);
+  check("las flechas cambian casillas", nr.value === 1 && n1.comps[2].params[2].value === true, nr);
+  r = await applyEffect({ kind: "video", id: "AE.Blur", name: "Desenfoque" }, [{ index: 0, kind: "number", v: 7 }], true);
+  check("Enter conserva lo ajustado", r.ok && n1.comps.length === 3 && n1.comps[2].params[0].value === 7, r);
+  check("sin vista previa las flechas avisan", /vista previa/.test(await fails(() => nudgeParam(0, "number", 1))));
 
   selection = [a, b, s];
   const before = [a.comps.length, s.comps.length];

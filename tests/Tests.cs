@@ -62,6 +62,7 @@ static class Tests
             "s escala   ·   o opacidad   ·   v volumen   ·   r rotación   ·   x posición x   ·   y posición y");
         var cmd = new CommandParser(CommandParser.DefaultAliases);
         Check("comando fit", cmd.Parse(" FIT ").Command, "fit");
+        Check("comando fill", cmd.Parse("fill").Command, "fill");
         Check("comando gap", cmd.Parse("gap").Command, "gap");
         Check("fit con más texto no es comando", cmd.Parse("fit 2").Command, null);
         Check("efecto", P("gaussian blur"), "busqueda");
@@ -81,6 +82,8 @@ static class Tests
         EffectTests();
         ServerTest();
         WatchTests();
+        AnimationTests();
+        HistoryTests();
         Console.WriteLine(failed == 0 ? "TODO OK" : failed + " fallo(s)");
         return failed;
     }
@@ -98,6 +101,71 @@ static class Tests
         if (r.Error != null) return "error";
         if (r.Pending != null) return "pendiente:" + r.Pending;
         return string.Join(" ", r.Values.Select(v => v.index + "=" + v.v + (v.to == null ? "" : ">" + v.to)));
+    }
+
+    // "p:inicio>fin:repetición:cuadros" de cada cambio, o "error".
+    static string L(string text)
+    {
+        var r = new CommandParser(CommandParser.DefaultAliases).Parse(text);
+        if (r.Error != null) return "error";
+        if (!r.Ok) return "busqueda";
+        return string.Join(" ", r.Changes.Select(c => c.p + ":" + (c.v == null ? "actual" : c.v.ToString()) + (c.to == null ? "" : ">" + c.to) + (c.rep == null ? "" : ":" + c.rep + ":" + c.every)));
+    }
+
+    static string C(string text)
+    {
+        var r = new CommandParser(CommandParser.DefaultAliases).Parse(text);
+        return r.Error != null ? "error" : r.Command == null ? "nada" : (r.Command + " " + r.Side + " " + r.Amount).Replace("  ", " ");
+    }
+
+    static void AnimationTests()
+    {
+        Check("pong", L("s 50 > 100 pong 15"), "scale:50>100:pong:15");
+        Check("loop con to", L("s 50 to 100 loop 20"), "scale:50>100:loop:20");
+        Check("pong sin número", L("s 50 > 100 pong"), "scale:50>100:pong:15");
+        Check("pong pegado y en mayúsculas", L("S50>100 PONG20"), "scale:50>100:pong:20");
+        Check("pong desde el actual", L("s > 110 pong 15"), "scale:actual>110:pong:15");
+        Check("loop para todo lo anterior", L("r 0 to 15 s 50 to 20 o to 0 loop 20"), "rotation:0>15:loop:20 scale:50>20:loop:20 opacity:actual>0:loop:20");
+        Check("cada uno con la suya", L("r 0 to 15 loop 20 s 50 to 20 pong 10"), "rotation:0>15:loop:20 scale:50>20:pong:10");
+        Check("lo de después no se repite", L("r 0 to 15 loop 20 s 50 to 20"), "rotation:0>15:loop:20 scale:50>20");
+        Check("un valor fijo sigue fijo", L("o 50 s 50 to 100 pong 15"), "opacity:50 scale:50>100:pong:15");
+        Check("pong sin rango", L("s 100 pong 15"), "error");
+        Check("loop repetido", L("s 1 > 2 loop 5 loop 6"), "error");
+        Check("loop de 0 cuadros", L("s 1 > 2 loop 0"), "error");
+        Check("loop solo busca efectos", L("loop 5"), "busqueda");
+        var parser = new CommandParser(CommandParser.DefaultAliases);
+        Check("describe pong", CommandParser.Describe(parser.Parse("s 50 > 100 pong 15").Changes), "Escala 50 ↔ 100, cada 15 cuadros");
+        Check("describe loop", CommandParser.Describe(parser.Parse("r > 15 loop 20").Changes), "Rotación actual → 15°, se repite cada 20 cuadros");
+
+        Check("fade", C("fade"), "fade both 10");
+        Check("fade 20", C("Fade 20"), "fade both 20");
+        Check("fade in", C("fade in"), "fade in 10");
+        Check("fade out 5", C("fade out 5"), "fade out 5");
+        Check("fade 0", C("fade 0"), "error");
+        Check("pop", C("pop"), "pop 10");
+        Check("pop 15", C("pop 15"), "pop 15");
+        Check("shake", C("shake"), "shake 10");
+        Check("shake 500", C("shake 500"), "error");
+        Check("popcorn no es pop", C("popcorn"), "nada");
+        foreach (var t in new[] { "fade in 5", "pop", "shake", "fit", "gap" })
+            Check("describe " + t, CommandParser.DescribeCommand(parser.Parse(t)).Length > 10, true);
+
+        var blur = new EffectParam { kind = "number", value = 0.3 };
+        Check("flecha suma", EffectCommand.Nudge(blur, 1, 1), 1.3);
+        Check("flecha con decimales no arrastra error", EffectCommand.Nudge(blur, -1, 0.1), 0.2);
+        Check("flecha en casilla", EffectCommand.Nudge(new EffectParam { kind = "bool", value = 0 }, 1, 10), 1.0);
+    }
+
+    static void HistoryTests()
+    {
+        var h = new CommandHistory();
+        Check("historial vacío", h.Older(), null);
+        h.Add("s 100"); h.Add("fill"); h.Add("s 100"); h.Add("gap");
+        Check("historial: último", h.Older(), "gap");
+        Check("historial: sin repetidos", h.Older() + "," + h.Older(), "s 100,fill");
+        Check("historial: se queda en el más antiguo", h.Older(), "fill");
+        Check("historial: más reciente", h.Newer() + "," + h.Newer(), "s 100,gap");
+        Check("historial: al final queda vacío", h.Newer() + h.Browsing, "False");
     }
 
     static void WatchTests()
@@ -171,7 +239,7 @@ static class Tests
             var buffer = new byte[4096];
             var r = ws.ReceiveAsync(new ArraySegment<byte>(buffer), CancellationToken.None).Result;
             Check("envía JSON", sent ? Encoding.UTF8.GetString(buffer, 0, r.Count) : null,
-                "{\"type\":\"params\",\"id\":1,\"changes\":[{\"p\":\"scale\",\"op\":\"set\",\"v\":99.5,\"to\":null}]}");
+                "{\"type\":\"params\",\"id\":1,\"changes\":[{\"p\":\"scale\",\"op\":\"set\",\"v\":99.5,\"to\":null,\"rep\":null,\"every\":0}]}");
         }
 
         using (var web = new ClientWebSocket())

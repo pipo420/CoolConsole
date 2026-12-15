@@ -25,9 +25,17 @@ USAR
     s += 10          suma al valor actual
     s 100 > 120      anima del inicio al final del clip
     s to 120         anima desde el valor actual
+    s 50 > 100 pong 15   va y vuelve cada 15 cuadros
+    s 50 > 100 loop 15   sube en 15 cuadros, salta al inicio y repite
+    fade 20          entrada y salida graduales (también fade in, fade out)
+    pop              el clip entra creciendo con un rebote
+    shake            temblor de cámara (de 1 a 100: shake 20)
     fit              ajusta el clip al cuadro
+    fill             llena el cuadro sin bordes negros (recorta lo que sobra)
     gap              cierra los huecos entre los clips seleccionados
 - Enter aplica, Esc cancela.
+- Con la barra vacía, flecha arriba repite lo último que aplicaste.
+- Tras pulsar Tab en un efecto, izquierda y derecha cambian el valor marcado.
 - CoolConsole se cierra sola al cerrar Premiere.
 
 DESINSTALAR

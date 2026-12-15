@@ -21,6 +21,10 @@ namespace CoolConsole
         public double? v { get; set; }
         /// <summary>Valor final de un rango ("s 100 > 120"); null si es un valor único.</summary>
         public double? to { get; set; }
+        /// <summary>Repetición de un rango: "loop", "pong" o null.</summary>
+        public string rep { get; set; }
+        /// <summary>Cuadros que dura cada tramo de la repetición.</summary>
+        public int every { get; set; }
     }
 
     public class Effect
@@ -33,8 +37,12 @@ namespace CoolConsole
     public class ParseResult
     {
         public List<Change> Changes;
-        /// <summary>Comando sin valores, como "fit" o "gap".</summary>
+        /// <summary>Comando, como "fit", "gap" o "fade".</summary>
         public string Command;
+        /// <summary>Número del comando ("fade 20"), ya con su valor por defecto.</summary>
+        public int Amount;
+        /// <summary>"in", "out" o "both"; solo para "fade".</summary>
+        public string Side;
         public string Error;
         public bool Ok { get { return Changes != null; } }
     }
@@ -73,19 +81,63 @@ namespace CoolConsole
         /// <summary>Comandos de una palabra y lo que hacen.</summary>
         public static readonly Dictionary<string, string> Commands = new Dictionary<string, string> {
             { "fit", "Ajustar la escala al cuadro (como Set to Frame Size)" },
+            { "fill", "Llenar el cuadro sin bordes negros (recorta lo que sobra)" },
             { "gap", "Cerrar los huecos entre los clips seleccionados" },
         };
+
+        public const int FadeFrames = 10, PopFrames = 10, ShakeAmount = 10, RepeatFrames = 15;
+        static readonly Regex Animated = new Regex(@"^(?:(?<name>fade)(?:\s+(?<side>in|out))?|(?<name>pop|shake))(?:\s*(?<n>\d{1,4}))?$");
+        static readonly Regex Repeat = new Regex(@"\G\s*(?<rep>loop|pong)\s*(?<n>\d{1,5})?(?=\s|\p{L}|$)", RegexOptions.IgnoreCase);
+
+        /// <summary>"fade", "fade in 20", "pop 15" o "shake 20".</summary>
+        static bool ParseAnimated(string word, ParseResult result)
+        {
+            var m = Animated.Match(word);
+            if (!m.Success) return false;
+            string name = m.Groups["name"].Value;
+            int amount = name == "fade" ? FadeFrames : name == "pop" ? PopFrames : ShakeAmount;
+            if (m.Groups["n"].Success) amount = int.Parse(m.Groups["n"].Value);
+            if (name == "shake" && (amount < 1 || amount > 100)) { result.Error = "shake va de 1 a 100"; return true; }
+            if (amount < 1 || (name == "pop" && amount < 2)) { result.Error = name + " necesita más cuadros, por ejemplo " + name + " 10"; return true; }
+            result.Command = name;
+            result.Amount = amount;
+            if (name == "fade") result.Side = m.Groups["side"].Success ? m.Groups["side"].Value : "both";
+            return true;
+        }
+
+        public static string DescribeCommand(ParseResult r)
+        {
+            if (r.Command == "fade")
+                return (r.Side == "in" ? "Entrada gradual" : r.Side == "out" ? "Salida gradual" : "Entrada y salida graduales") + " de " + r.Amount + " cuadros (opacidad y volumen)";
+            if (r.Command == "pop") return "Entrada con rebote de escala en " + r.Amount + " cuadros";
+            if (r.Command == "shake") return "Temblor de cámara, intensidad " + r.Amount + " de 100";
+            return Commands[r.Command];
+        }
 
         public ParseResult Parse(string text)
         {
             var result = new ParseResult();
             string word = TextUtil.Fold(text.Trim());
             if (Commands.ContainsKey(word)) { result.Command = word; return result; }
+            if (ParseAnimated(word, result)) return result;
             var changes = new List<Change>();
             int pos = 0;
             text = text.TrimEnd();
             while (pos < text.Length)
             {
+                // "loop 20" o "pong 20": repite los rangos anteriores que aún no tengan repetición.
+                var repeat = changes.Count > 0 ? Repeat.Match(text, pos) : Match.Empty;
+                if (repeat.Success)
+                {
+                    string rep = repeat.Groups["rep"].Value.ToLowerInvariant();
+                    int every = repeat.Groups["n"].Success ? int.Parse(repeat.Groups["n"].Value) : RepeatFrames;
+                    var ranges = changes.Where(c => c.to != null && c.rep == null).ToList();
+                    if (ranges.Count == 0) { result.Error = rep + " necesita dos valores, por ejemplo s 50 > 100 " + rep + " 15"; return result; }
+                    if (every < 1) { result.Error = rep + " necesita al menos 1 cuadro"; return result; }
+                    foreach (var c in ranges) { c.rep = rep; c.every = every; }
+                    pos = repeat.Index + repeat.Length;
+                    continue;
+                }
                 var m = Token.Match(text, pos);
                 if (!m.Success)
                 {
@@ -152,6 +204,9 @@ namespace CoolConsole
                 { "rotation", "°" }, { "x", " px" }, { "y", " px" } };
             return string.Join("   ·   ", changes.Select(c =>
             {
+                if (c.rep != null)
+                    return names[c.p] + " " + (c.v == null ? "actual" : Show(c.v.Value)) + (c.rep == "pong" ? " ↔ " : " → ") + Show(c.to.Value) + units[c.p] +
+                        (c.rep == "pong" ? ", cada " : ", se repite cada ") + c.every + " cuadros";
                 if (c.to != null) return names[c.p] + " de " + (c.v == null ? "su valor actual" : Show(c.v.Value)) + " a " + Show(c.to.Value) + units[c.p] + " en todo el clip";
                 if (c.op == "add") return names[c.p] + (c.v < 0 ? " − " : " + ") + Show(Math.Abs(c.v.Value)) + units[c.p];
                 return names[c.p] + " → " + Show(c.v.Value) + units[c.p];
@@ -231,6 +286,41 @@ namespace CoolConsole
                 .Where(l => l.Length > 0 && l[0] != '#')
                 .Select(TextUtil.Fold));
             return parameters.Where(p => !hidden.Contains(TextUtil.Fold(p.name.Trim()))).ToList();
+        }
+    }
+
+    /// <summary>Lo último que se escribió, para repetirlo con la flecha arriba.</summary>
+    public class CommandHistory
+    {
+        const int Max = 50;
+        readonly List<string> items = new List<string>();
+        int position; // items.Count = no se está recorriendo
+
+        public bool Browsing { get { return position < items.Count; } }
+
+        public void Add(string text)
+        {
+            text = (text ?? "").Trim();
+            if (text.Length > 0) { items.Remove(text); items.Add(text); }
+            if (items.Count > Max) items.RemoveAt(0);
+            Reset();
+        }
+
+        public void Reset() { position = items.Count; }
+
+        /// <summary>Texto anterior, o null si no hay ninguno. En el más antiguo se queda ahí.</summary>
+        public string Older()
+        {
+            if (items.Count == 0) return null;
+            position = Math.Max(0, position - 1);
+            return items[position];
+        }
+
+        /// <summary>Texto más reciente; "" al pasar del último.</summary>
+        public string Newer()
+        {
+            position = Math.Min(items.Count, position + 1);
+            return Browsing ? items[position] : "";
         }
     }
 
@@ -327,6 +417,13 @@ namespace CoolConsole
                 .OrderByDescending(x => x.s).Select(x => x.p).FirstOrDefault();
         }
 
+        /// <summary>Valor tras pulsar izquierda (-1) o derecha (1). Las casillas pasan a no o sí.</summary>
+        public static double Nudge(EffectParam param, int direction, double step)
+        {
+            if (param.kind == "bool") return direction > 0 ? 1 : 0;
+            return Math.Round((param.value ?? 0) + direction * step, 4);
+        }
+
         public static string ShowValue(EffectParam param, double value)
         {
             if (param.kind == "bool") return value != 0 ? "sí" : "no";
@@ -374,6 +471,9 @@ namespace CoolConsole
         public string message { get; set; }
         public string text { get; set; }
         public List<Effect> effects { get; set; }
+        /// <summary>Solo en "nudged": parámetro ajustado y valor que quedó.</summary>
+        public int index { get; set; }
+        public double? value { get; set; }
     }
 
     /// <summary>Servidor WebSocket local al que se conecta el plugin.</summary>

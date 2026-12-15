@@ -50,6 +50,7 @@ namespace CoolConsole
         bool hotkeyOn;
         readonly PremiereWatch premiere = new PremiereWatch();
         int nextId;
+        int nudgeId;
 
         [STAThread]
         static void Main()
@@ -101,7 +102,7 @@ namespace CoolConsole
             app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
             app.DispatcherUnhandledException += (s, e) => { Log("Error: " + e.Exception); e.Handled = true; };
 
-            window = new SearchWindow(LoadParser) { SendParams = SendParams, SendEffect = SendEffect, Describe = Describe, CancelPreview = CancelPreview, SendCommand = SendCommand };
+            window = new SearchWindow(LoadParser) { SendParams = SendParams, SendEffect = SendEffect, Describe = Describe, CancelPreview = CancelPreview, SendCommand = SendCommand, SendNudge = SendNudge };
             server.Received += m => app.Dispatcher.BeginInvoke((Action)(() => OnMessage(m)));
             server.ConnectionChanged += () => app.Dispatcher.BeginInvoke((Action)UpdateState);
             server.Start();
@@ -198,10 +199,10 @@ namespace CoolConsole
             window.SetConnected(server.Connected);
         }
 
-        int NewRequest()
+        int NewRequest(int seconds = 10)
         {
             int id = ++nextId;
-            var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(seconds) };
             timer.Tick += (s, e) =>
             {
                 Finish(id);
@@ -212,7 +213,11 @@ namespace CoolConsole
                     window.ShowParamsError(effect, "Premiere no respondió");
                     CancelPreview(); // por si llega a aplicarlo tarde
                 }
-                else Toast.Show("Premiere no respondió");
+                else
+                {
+                    if (id == nudgeId) window.NudgeFailed();
+                    Toast.Show("Premiere no respondió");
+                }
             };
             pending[id] = timer;
             timer.Start();
@@ -227,13 +232,22 @@ namespace CoolConsole
             pending.Remove(id);
         }
 
-        void SendParams(List<Change> changes) { Send(new { type = "params", id = NewRequest(), changes = changes }); }
+        void SendParams(List<Change> changes) { Send(new { type = "params", id = NewRequest(AnimationTimeout), changes = changes }); }
         void SendEffect(Effect effect, List<EffectValue> values, bool fromPreview)
         {
             Send(new { type = "effect", id = NewRequest(), effect = effect, values = values ?? new List<EffectValue>(), fromPreview = fromPreview });
         }
 
-        void SendCommand(string name) { Send(new { type = "command", id = NewRequest(), name = name }); }
+        // Crear cientos de keyframes puede tardar más que un cambio normal.
+        const int AnimationTimeout = 60;
+
+        void SendCommand(ParseResult c) { Send(new { type = "command", id = NewRequest(AnimationTimeout), name = c.Command, amount = c.Amount, side = c.Side }); }
+
+        void SendNudge(EffectParam param, double value)
+        {
+            nudgeId = NewRequest();
+            Send(new { type = "nudge", id = nudgeId, index = param.index, kind = param.kind, v = value });
+        }
 
         void CancelPreview() { Send(new { type = "cancel", id = NewRequest() }); }
 
@@ -256,7 +270,11 @@ namespace CoolConsole
                 describing.Remove(id);
                 window.ShowParamsError(effect, "El plugin no está conectado");
             }
-            else Toast.Show("El plugin no está conectado. Abre el panel CoolConsole en Premiere.");
+            else
+            {
+                if (id == nudgeId) window.NudgeFailed();
+                Toast.Show("El plugin no está conectado. Abre el panel CoolConsole en Premiere.");
+            }
         }
 
         void OnMessage(PluginMessage m)
@@ -279,6 +297,12 @@ namespace CoolConsole
                 describing.Remove(m.id);
                 if (!m.ok) { window.ShowParamsError(effect, m.message); return; }
                 window.ShowParams(effect, HiddenParams.Filter(m.@params ?? new List<EffectParam>(), HiddenList()));
+            }
+            else if (m.type == "nudged")
+            {
+                Finish(m.id);
+                if (!m.ok) Log("Fallo al ajustar: " + m.message);
+                if (m.id == nudgeId) window.NudgeDone(m.index, m.value, m.ok ? null : m.message);
             }
             else if (m.type == "result")
             {
@@ -320,11 +344,12 @@ namespace CoolConsole
     class SearchWindow : Window
     {
         const int MaxResults = 8;
-        const string ParamsHelp = "Valor del marcado, o nombre y valor: blur 30 · Enter guarda · Esc lo quita";
+        const string ParamsHelp = "← → ajusta (Shift 10, Ctrl 0.1), o escribe: blur 30 · Enter guarda · Esc lo quita";
 
         public List<Effect> Effects = new List<Effect>();
         public Action<List<Change>> SendParams;
-        public Action<string> SendCommand;
+        public Action<ParseResult> SendCommand;
+        public Action<EffectParam, double> SendNudge;
         public Action<Effect, List<EffectValue>, bool> SendEffect;
         public Action<Effect> Describe;
         public Action CancelPreview;
@@ -351,6 +376,15 @@ namespace CoolConsole
         int paramSelected;
         // Tab ya aplicó el efecto: si no se confirma con Enter, hay que quitarlo.
         bool previewApplied;
+
+        // Ajuste con flechas: se envía un valor cada vez; si se mantiene pulsada, solo el último.
+        readonly Dictionary<int, EffectValue> nudged = new Dictionary<int, EffectValue>();
+        EffectParam nudgeWaiting;
+        bool nudgeBusy;
+        string nudgeError;
+
+        readonly CommandHistory history = new CommandHistory();
+        bool recalling; // el texto lo pone el historial, no el usuario
 
         public SearchWindow(Func<CommandParser> loadParser)
         {
@@ -383,7 +417,7 @@ namespace CoolConsole
             root.Children.Add(list);
             Content = Ui.Frame(root);
 
-            input.TextChanged += (s, e) => Refresh();
+            input.TextChanged += (s, e) => { if (!recalling) history.Reset(); nudgeError = null; Refresh(); };
             PreviewKeyDown += OnKey;
             Deactivated += (s, e) => { DropPreview(); Hide(); };
         }
@@ -392,6 +426,7 @@ namespace CoolConsole
         {
             if (!previewApplied) return;
             previewApplied = false;
+            ResetNudge();
             CancelPreview();
         }
 
@@ -405,6 +440,7 @@ namespace CoolConsole
             connected = isConnected;
             parser = loadParser();
             LeaveParams("");
+            history.Reset();
             Ui.PlaceAtCursor(this, 420);
             Show();
             Activate();
@@ -426,6 +462,7 @@ namespace CoolConsole
             editing = effect;
             effectParams = null;
             paramsError = null;
+            ResetNudge();
             previewApplied = true;
             chip.Text = effect.name + "  ›";
             chip.Visibility = Visibility.Visible;
@@ -444,6 +481,58 @@ namespace CoolConsole
             input.CaretIndex = query.Length;
             Refresh();
         }
+
+        void ResetNudge()
+        {
+            nudged.Clear();
+            nudgeWaiting = null;
+            nudgeBusy = false;
+            nudgeError = null;
+        }
+
+        void Nudge(int direction)
+        {
+            var param = effectParams[paramSelected];
+            double step = (Keyboard.Modifiers & ModifierKeys.Shift) != 0 ? 10 : (Keyboard.Modifiers & ModifierKeys.Control) != 0 ? 0.1 : 1;
+            double next = EffectCommand.Nudge(param, direction, step);
+            if (next == param.value) return;
+            param.value = next;
+            nudged[param.index] = new EffectValue { index = param.index, kind = param.kind, v = next };
+            nudgeError = null;
+            // Si quedaba otro parámetro por enviar, Enter lo manda igualmente: está en `nudged`.
+            nudgeWaiting = param;
+            PushNudge();
+            Refresh();
+        }
+
+        void PushNudge()
+        {
+            if (nudgeBusy || nudgeWaiting == null) return;
+            var param = nudgeWaiting;
+            nudgeWaiting = null;
+            nudgeBusy = true;
+            SendNudge(param, param.value.Value);
+        }
+
+        /// <summary>El plugin aplicó el valor; `value` es el que quedó en Premiere.</summary>
+        public void NudgeDone(int index, double? value, string error)
+        {
+            if (!nudgeBusy || !InParams || effectParams == null) return; // respuesta de un efecto ya cerrado
+            nudgeBusy = false;
+            var param = effectParams.FirstOrDefault(p => p.index == index);
+            if (param != null && param != nudgeWaiting && value != null)
+            {
+                // Premiere puede limitar el valor (por ejemplo, un desenfoque no baja de 0).
+                param.value = Math.Round(value.Value, 4);
+                EffectValue kept;
+                if (nudged.TryGetValue(index, out kept)) kept.v = param.value.Value;
+            }
+            nudgeError = error;
+            PushNudge();
+            Refresh();
+        }
+
+        public void NudgeFailed() { nudgeBusy = false; nudgeWaiting = null; }
 
         public void ShowParams(Effect effect, List<EffectParam> parameters)
         {
@@ -478,7 +567,7 @@ namespace CoolConsole
 
             if (!connected) Warn("Sin conexión: abre el panel CoolConsole en Premiere");
             else if (parsed.Error != null) Warn(parsed.Error);
-            else if (parsed.Command != null) hint.Text = CommandParser.Commands[parsed.Command];
+            else if (parsed.Command != null) hint.Text = CommandParser.DescribeCommand(parsed);
             else if (parsed.Ok) hint.Text = CommandParser.Describe(parsed.Changes);
             else if (input.Text.Trim().Length == 0) hint.Text = "";
             else hint.Text = results.Count == 0 ? "Sin resultados" : "Enter aplica a los clips seleccionados · Tab edita sus parámetros";
@@ -493,6 +582,7 @@ namespace CoolConsole
             effectParsed = EffectCommand.Parse(input.Text, effectParams, paramSelected);
             if (!connected) Warn("Sin conexión: abre el panel CoolConsole en Premiere");
             else if (effectParsed.Error != null) Warn(effectParsed.Error);
+            else if (nudgeError != null) Warn(nudgeError);
             else if (effectParsed.Pending != null) hint.Text = effectParsed.Pending;
             else if (effectParams.All(p => !p.Editable)) hint.Text = "Este efecto no tiene parámetros que se puedan editar aquí. Enter lo aplica";
             else hint.Text = ParamsHelp;
@@ -553,8 +643,11 @@ namespace CoolConsole
             bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
             if (e.Key == Key.Escape) { DropPreview(); CloseAndReturn(); }
             else if (e.Key == Key.Enter) Accept();
+            else if (e.Key == Key.Up && !InParams && (history.Browsing || input.Text.Length == 0)) Recall(history.Older());
+            else if (e.Key == Key.Down && !InParams && history.Browsing) Recall(history.Newer());
             else if (e.Key == Key.Down) Move(1);
             else if (e.Key == Key.Up) Move(-1);
+            else if ((e.Key == Key.Left || e.Key == Key.Right) && CanNudge) Nudge(e.Key == Key.Right ? 1 : -1);
             else if (e.Key == Key.Tab)
             {
                 if (InParams) Move(shift ? -1 : 1);
@@ -563,6 +656,21 @@ namespace CoolConsole
             else if (e.Key == Key.Back && InParams && input.Text.Length == 0) LeaveParams(savedQuery);
             else return;
             e.Handled = true;
+        }
+
+        // Con texto escrito, izquierda y derecha mueven el cursor del texto.
+        bool CanNudge
+        {
+            get { return InParams && connected && input.Text.Length == 0 && paramsError == null && effectParams != null && paramSelected < effectParams.Count && effectParams[paramSelected].Editable; }
+        }
+
+        void Recall(string text)
+        {
+            if (text == null) return;
+            recalling = true;
+            input.Text = text;
+            input.CaretIndex = text.Length;
+            recalling = false;
         }
 
         void Move(int step)
@@ -588,26 +696,32 @@ namespace CoolConsole
             {
                 if (paramsError != null || effectParams == null || !effectParsed.Ok) return;
                 var effect = editing;
-                var values = effectParsed.Values;
+                // Lo escrito manda sobre lo ajustado con flechas.
+                var values = effectParsed.Values.Concat(nudged.Values.Where(n => effectParsed.Values.All(v => v.index != n.index))).ToList();
+                history.Add(effect.name);
+                ResetNudge();
                 previewApplied = false; // se queda: no hay que quitarlo al cerrar
                 CloseAndReturn();
                 SendEffect(effect, values, true);
             }
             else if (parsed.Command != null)
             {
-                var command = parsed.Command;
+                var command = parsed;
+                history.Add(input.Text);
                 CloseAndReturn();
                 SendCommand(command);
             }
             else if (parsed.Ok)
             {
                 var changes = parsed.Changes;
+                history.Add(input.Text);
                 CloseAndReturn();
                 SendParams(changes);
             }
             else if (results.Count > 0)
             {
                 var effect = results[selected];
+                history.Add(effect.name);
                 CloseAndReturn();
                 SendEffect(effect, null, false);
             }

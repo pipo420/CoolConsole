@@ -2,7 +2,7 @@
   "manifestVersion": 5,
   "id": "local.consola.premiere",
   "name": "CoolConsole",
-  "version": "1.1.0",
+  "version": "1.2.1",
   "main": "index.html",
   "host": {
     "app": "premierepro",
